@@ -1,6 +1,8 @@
 use serde_json::Value;
 
-use crate::types::{BasicCheckResult, ChimeraResult, DetailedCheckResult, NsfwCheckResult, RawJson};
+use crate::types::{
+    BasicCheckResult, ChimeraResult, DetailedCheckResult, NsfwCheckResult, RawJson,
+};
 
 pub(crate) fn ensure_payload(value: Value) -> crate::Result<RawJson> {
     let payload = match value {
@@ -35,7 +37,10 @@ pub(crate) fn parse_basic(payload: RawJson) -> BasicCheckResult {
 
 pub(crate) fn parse_detailed(payload: RawJson) -> DetailedCheckResult {
     let result = string_value(payload.get("result"));
-    let screenshot_url = first_string(&payload, &["screenshot url", "screenshot_url", "screenshotUrl"]);
+    let screenshot_url = first_string(
+        &payload,
+        &["screenshot url", "screenshot_url", "screenshotUrl"],
+    );
     let tag = string_value(payload.get("tag"));
     DetailedCheckResult {
         is_malicious: is_malicious_text(result.as_deref()),
@@ -63,7 +68,10 @@ pub(crate) fn parse_chimera(payload: RawJson) -> ChimeraResult {
     let result = string_value(payload.get("result"));
     let probability = number_value(payload.get("probability"));
     let detection_method = first_string(&payload, &["detection_method", "detectionMethod"]);
-    let matched_signatures = integer_value(first_value(&payload, &["matched_signatures", "matchedSignatures"]));
+    let matched_signatures = integer_value(first_value(
+        &payload,
+        &["matched_signatures", "matchedSignatures"],
+    ));
     let url = string_value(payload.get("url"));
     ChimeraResult {
         is_malicious: is_malicious_text(result.as_deref()),
@@ -77,6 +85,14 @@ pub(crate) fn parse_chimera(payload: RawJson) -> ChimeraResult {
 }
 
 pub(crate) fn error_message_from_payload(payload: &RawJson, fallback: &str) -> String {
+    if let Some(message) = payload
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+    {
+        return message.to_string();
+    }
     for key in ["Error", "error", "message", "detail"] {
         if let Some(value) = payload.get(key) {
             if let Some(text) = value.as_str() {
@@ -118,7 +134,9 @@ fn number_value(value: Option<&Value>) -> Option<f64> {
 
 fn integer_value(value: Option<&Value>) -> Option<i64> {
     match value {
-        Some(Value::Number(number)) => number.as_i64().or_else(|| number.as_u64().map(|value| value as i64)),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_u64().map(|value| value as i64)),
         Some(Value::String(text)) => text.parse().ok(),
         _ => None,
     }
@@ -126,12 +144,18 @@ fn integer_value(value: Option<&Value>) -> Option<i64> {
 
 fn is_malicious_text(result: Option<&str>) -> bool {
     let value = result.unwrap_or_default().trim().to_lowercase();
-    for phrase in ["didn't detect", "did not detect", "no malicious", "not malicious"] {
+    for phrase in [
+        "didn't detect",
+        "did not detect",
+        "no malicious",
+        "not malicious",
+    ] {
         if value.contains(phrase) {
             return false;
         }
     }
-    matches!(value.as_str(), "might be malicious" | "malicious" | "true") || value.contains("malicious")
+    matches!(value.as_str(), "might be malicious" | "malicious" | "true")
+        || value.contains("malicious")
 }
 
 fn is_safe_text(result: Option<&str>) -> bool {

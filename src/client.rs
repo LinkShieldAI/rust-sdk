@@ -7,8 +7,13 @@ use tokio::time::sleep;
 use url::Url;
 
 use crate::error::{LinkShieldAIError, Result};
-use crate::parse::{ensure_payload, error_message_from_payload, parse_basic, parse_chimera, parse_detailed, parse_nsfw};
-use crate::types::{BasicCheckResult, ChimeraResult, DetailedCheckResult, NsfwCheckResult};
+use crate::parse::{
+    ensure_payload, error_message_from_payload, parse_basic, parse_chimera, parse_detailed,
+    parse_nsfw,
+};
+use crate::types::{
+    BasicCheckResult, ChimeraResult, DetailedCheckResult, NsfwCheckResult, ScanResult,
+};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.linkshieldai.com";
 
@@ -49,29 +54,84 @@ impl LinkShieldAI {
     }
 
     pub async fn basic_check(&self, url: &str) -> Result<BasicCheckResult> {
-        let payload = self.get_json("/", &[("key", self.api_key.as_str()), ("url", url)]).await?;
+        let payload = self.get_json("/", &[("url", url)]).await?;
         Ok(parse_basic(payload))
     }
 
     pub async fn detailed_check(&self, url: &str) -> Result<DetailedCheckResult> {
-        let payload = self
-            .get_json("/classify_link", &[("key", self.api_key.as_str()), ("url", url)])
-            .await?;
+        let payload = self.get_json("/classify_link", &[("url", url)]).await?;
         Ok(parse_detailed(payload))
     }
 
     pub async fn nsfw_check(&self, url: &str) -> Result<NsfwCheckResult> {
-        let payload = self
-            .get_json("/nsfw/site", &[("key", self.api_key.as_str()), ("url", url)])
-            .await?;
+        let payload = self.get_json("/nsfw/site", &[("url", url)]).await?;
         Ok(parse_nsfw(payload))
     }
 
     pub async fn chimera(&self, url: &str) -> Result<ChimeraResult> {
-        let payload = self
-            .get_json("/chimera", &[("key", self.api_key.as_str()), ("url", url)])
-            .await?;
+        let payload = self.get_json("/chimera", &[("url", url)]).await?;
         Ok(parse_chimera(payload))
+    }
+
+    pub async fn scan(&self, url: &str, mode: &str) -> Result<ScanResult> {
+        if !matches!(mode, "standard" | "detailed" | "deep") {
+            return Err(LinkShieldAIError::InvalidInput(
+                "scan mode must be standard, detailed, or deep".to_string(),
+            ));
+        }
+        let endpoint = format!("{}/v1/scan", self.base_url);
+        for attempt in 0..=self.max_retries {
+            let response = self
+                .http_client
+                .post(&endpoint)
+                .bearer_auth(&self.api_key)
+                .json(&serde_json::json!({ "url": url, "mode": mode }))
+                .timeout(self.timeout)
+                .send()
+                .await;
+            match response {
+                Ok(response)
+                    if attempt < self.max_retries && is_retryable_status(response.status()) =>
+                {
+                    let delay = retry_delay(attempt, self.backoff_factor, retry_after(&response));
+                    sleep(delay).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let retry = retry_after(&response);
+                    let payload: Value = response.json().await?;
+                    if status.is_success() {
+                        return serde_json::from_value(payload).map_err(|error| {
+                            LinkShieldAIError::Response {
+                                message: error.to_string(),
+                                payload: None,
+                            }
+                        });
+                    }
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        return Err(LinkShieldAIError::RateLimit { retry_after: retry });
+                    }
+                    let object = payload.as_object().cloned();
+                    let message = object
+                        .as_ref()
+                        .map(|value| error_message_from_payload(value, "LinkShieldAI scan failed."))
+                        .unwrap_or_else(|| "LinkShieldAI scan failed.".to_string());
+                    return Err(LinkShieldAIError::Status {
+                        status_code: status.as_u16(),
+                        message,
+                        payload: Some(payload),
+                    });
+                }
+                Err(error) if attempt < self.max_retries => {
+                    sleep(retry_delay(attempt, self.backoff_factor, None)).await;
+                    drop(error);
+                }
+                Err(error) => return Err(LinkShieldAIError::Connection(error)),
+            }
+        }
+        Err(LinkShieldAIError::InvalidInput(
+            "request failed after retries".to_string(),
+        ))
     }
 
     pub async fn is_malicious(&self, url: &str) -> Result<bool> {
@@ -82,9 +142,15 @@ impl LinkShieldAI {
         Ok(self.nsfw_check(url).await?.is_nsfw)
     }
 
-    pub async fn get_screenshot(&self, file_name_or_url: &str, output_path: Option<&Path>) -> Result<Vec<u8>> {
+    pub async fn get_screenshot(
+        &self,
+        file_name_or_url: &str,
+        output_path: Option<&Path>,
+    ) -> Result<Vec<u8>> {
         let file_name = screenshot_file_name(file_name_or_url)?;
-        let response = self.request("/screenshot/", &[("file", file_name.as_str())], true).await?;
+        let response = self
+            .request("/screenshot/", &[("file", file_name.as_str())], true)
+            .await?;
         let bytes = response.bytes().await?.to_vec();
         if let Some(path) = output_path {
             tokio::fs::write(path, &bytes).await?;
@@ -92,7 +158,11 @@ impl LinkShieldAI {
         Ok(bytes)
     }
 
-    async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Map<String, Value>> {
+    async fn get_json(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<serde_json::Map<String, Value>> {
         let response = self.request(path, query, false).await?;
         let status = response.status();
         let final_retry_after = retry_after(&response);
@@ -127,7 +197,12 @@ impl LinkShieldAI {
         }
         let message = payload
             .as_ref()
-            .map(|payload| error_message_from_payload(payload, &format!("LinkShieldAI API returned HTTP {}.", status.as_u16())))
+            .map(|payload| {
+                error_message_from_payload(
+                    payload,
+                    &format!("LinkShieldAI API returned HTTP {}.", status.as_u16()),
+                )
+            })
             .unwrap_or_else(|| format!("LinkShieldAI API returned HTTP {}.", status.as_u16()));
         Err(LinkShieldAIError::Status {
             status_code: status.as_u16(),
@@ -136,7 +211,12 @@ impl LinkShieldAI {
         })
     }
 
-    async fn request(&self, path: &str, query: &[(&str, &str)], screenshot_path: bool) -> Result<reqwest::Response> {
+    async fn request(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        screenshot_path: bool,
+    ) -> Result<reqwest::Response> {
         let url = if screenshot_path {
             let file_name = query
                 .iter()
@@ -157,11 +237,18 @@ impl LinkShieldAI {
 
         let mut last_error: Option<reqwest::Error> = None;
         for attempt in 0..=self.max_retries {
-            let response = self.http_client.get(&url).timeout(self.timeout).send().await;
+            let response = self
+                .http_client
+                .get(&url)
+                .bearer_auth(&self.api_key)
+                .timeout(self.timeout)
+                .send()
+                .await;
             match response {
                 Ok(response) => {
                     if attempt < self.max_retries && is_retryable_status(response.status()) {
-                        let delay = retry_delay(attempt, self.backoff_factor, retry_after(&response));
+                        let delay =
+                            retry_delay(attempt, self.backoff_factor, retry_after(&response));
                         sleep(delay).await;
                         continue;
                     }
@@ -180,7 +267,9 @@ impl LinkShieldAI {
 
         match last_error {
             Some(error) => Err(LinkShieldAIError::Connection(error)),
-            None => Err(LinkShieldAIError::InvalidInput("request failed after retries".to_string())),
+            None => Err(LinkShieldAIError::InvalidInput(
+                "request failed after retries".to_string(),
+            )),
         }
     }
 }
@@ -188,7 +277,11 @@ impl LinkShieldAI {
 impl LinkShieldAIBuilder {
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         let api_key = api_key.into();
-        self.api_key = if api_key.is_empty() { None } else { Some(api_key) };
+        self.api_key = if api_key.is_empty() {
+            None
+        } else {
+            Some(api_key)
+        };
         self
     }
 
@@ -238,7 +331,10 @@ impl LinkShieldAIBuilder {
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
     )
 }
 
@@ -251,13 +347,20 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .map(|seconds| Duration::from_secs_f64(seconds.max(0.0)))
 }
 
-fn retry_delay(attempt: usize, backoff_factor: Duration, retry_after: Option<Duration>) -> Duration {
+fn retry_delay(
+    attempt: usize,
+    backoff_factor: Duration,
+    retry_after: Option<Duration>,
+) -> Duration {
     retry_after.unwrap_or_else(|| backoff_factor.mul_f64(2_f64.powi(attempt as i32)))
 }
 
 fn screenshot_file_name(file_name_or_url: &str) -> Result<String> {
     if let Ok(url) = Url::parse(file_name_or_url) {
-        if let Some(segment) = url.path_segments().and_then(|mut segments| segments.next_back()) {
+        if let Some(segment) = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+        {
             if !segment.is_empty() {
                 return Ok(segment.to_string());
             }

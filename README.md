@@ -1,5 +1,15 @@
 # LinkShieldAI Rust SDK
 
+New integrations should use `client.scan(url, mode).await`, which calls Bearer-authenticated `POST /v1/scan`. Existing methods remain for compatibility.
+
+```rust
+let client = linkshieldai::LinkShieldAI::new(std::env::var("LINKSHIELDAI_API_KEY")?)?;
+let result = client.scan("https://example.com", "standard").await?;
+println!("{} {}", result.verdict, result.request_id);
+```
+
+`UNKNOWN` means the API found no decisive signal. Do not treat it as `SAFE`.
+
 Rust SDK for the LinkShieldAI API at `https://api.linkshieldai.com`.
 
 The SDK supports basic URL safety checks, detailed checks with screenshot URL and detected tag, screenshot download, NSFW site checks, Chimera AI classification, retry/backoff for transient API failures, and a small command-line tool.
@@ -8,12 +18,12 @@ The SDK supports basic URL safety checks, detailed checks with screenshot URL an
 
 ```toml
 [dependencies]
-linkshieldai = "0.1"
+linkshieldai = "0.2"
 ```
 
 ## Authentication
 
-The API uses a query parameter named `key`.
+Every SDK request sends the key as an `Authorization: Bearer` header. Legacy endpoints receive only the URL as a query parameter.
 
 ```rust
 use linkshieldai::LinkShieldAI;
@@ -76,6 +86,9 @@ Retries are applied to temporary connection failures and HTTP `429`, `502`, `503
 ## CLI
 
 ```bash
+cargo run --bin linkshieldai -- --api-key YOUR_API_KEY scan https://example.com --mode standard
+cargo run --bin linkshieldai -- --api-key YOUR_API_KEY scan https://example.com --mode detailed
+cargo run --bin linkshieldai -- --api-key YOUR_API_KEY scan https://example.com --mode deep
 cargo run --bin linkshieldai -- --api-key YOUR_API_KEY basic https://example.com
 cargo run --bin linkshieldai -- --api-key YOUR_API_KEY detailed https://example.com
 cargo run --bin linkshieldai -- --api-key YOUR_API_KEY nsfw https://example.com

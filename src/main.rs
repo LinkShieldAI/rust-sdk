@@ -5,7 +5,10 @@ use clap::{Parser, Subcommand};
 use linkshieldai::LinkShieldAI;
 
 #[derive(Debug, Parser)]
-#[command(name = "linkshieldai", about = "Command line client for the LinkShieldAI API.")]
+#[command(
+    name = "linkshieldai",
+    about = "Command line client for the LinkShieldAI API."
+)]
 struct Cli {
     #[arg(long, help = "LinkShieldAI API key. Defaults to LINKSHIELDAI_API_KEY.")]
     api_key: Option<String>,
@@ -16,7 +19,11 @@ struct Cli {
     #[arg(long, default_value_t = 10.0, help = "Request timeout in seconds.")]
     timeout: f64,
 
-    #[arg(long, default_value_t = 2, help = "Retry attempts for transient failures.")]
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Retry attempts for transient failures."
+    )]
     max_retries: usize,
 
     #[command(subcommand)]
@@ -25,6 +32,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(about = "Run the versioned URL-risk scan.")]
+    Scan {
+        url: String,
+        #[arg(long, default_value = "standard", value_parser = ["standard", "detailed", "deep"])]
+        mode: String,
+    },
+
     #[command(about = "Run a basic URL safety check.")]
     Basic { url: String },
 
@@ -50,7 +64,8 @@ async fn main() {
     if let Err(error) = run().await {
         eprintln!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "error": error.to_string() })).unwrap()
+            serde_json::to_string_pretty(&serde_json::json!({ "error": error.to_string() }))
+                .unwrap()
         );
         std::process::exit(1);
     }
@@ -66,6 +81,7 @@ async fn run() -> linkshieldai::Result<()> {
         .build()?;
 
     match cli.command {
+        Command::Scan { url, mode } => print_json(&client.scan(&url, &mode).await?)?,
         Command::Basic { url } => print_json(&client.basic_check(&url).await?)?,
         Command::Detailed { url } => print_json(&client.detailed_check(&url).await?)?,
         Command::Nsfw { url } => print_json(&client.nsfw_check(&url).await?)?,
@@ -74,7 +90,9 @@ async fn run() -> linkshieldai::Result<()> {
             file_name_or_url,
             output,
         } => {
-            client.get_screenshot(&file_name_or_url, Some(&output)).await?;
+            client
+                .get_screenshot(&file_name_or_url, Some(&output))
+                .await?;
             print_json(&serde_json::json!({ "saved": output }))?;
         }
     }
@@ -85,9 +103,11 @@ async fn run() -> linkshieldai::Result<()> {
 fn print_json(value: &impl serde::Serialize) -> linkshieldai::Result<()> {
     println!(
         "{}",
-        serde_json::to_string_pretty(value).map_err(|error| linkshieldai::LinkShieldAIError::Response {
-            message: error.to_string(),
-            payload: None,
+        serde_json::to_string_pretty(value).map_err(|error| {
+            linkshieldai::LinkShieldAIError::Response {
+                message: error.to_string(),
+                payload: None,
+            }
         })?
     );
     Ok(())

@@ -1,13 +1,18 @@
-use std::path::PathBuf;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use httpmock::Method::GET;
+use httpmock::Method::{GET, POST};
 use httpmock::MockServer;
 use linkshieldai::{LinkShieldAI, LinkShieldAIError};
+
+fn environment_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn client(server: &MockServer) -> LinkShieldAI {
     LinkShieldAI::builder()
@@ -20,18 +25,39 @@ fn client(server: &MockServer) -> LinkShieldAI {
 
 #[test]
 fn requires_api_key() {
+    let _guard = environment_lock().lock().unwrap();
     std::env::remove_var("LINKSHIELDAI_API_KEY");
     let error = LinkShieldAI::new("").unwrap_err();
     assert!(matches!(error, LinkShieldAIError::Authentication));
 }
 
 #[tokio::test]
+async fn scan_posts_bearer_authenticated_v1_request() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(POST).path("/v1/scan").header("authorization", "Bearer test-key");
+        then.status(200).json_body_obj(&serde_json::json!({"request_id":"req-1","url":{"submitted":"https://example.com","normalized":"https://example.com/","redirects":[]},"mode":"standard","verdict":"SAFE","confidence":null,"risk_score":null,"threat_categories":[],"reason_codes":["KNOWN_SAFE_MATCH"],"brand_target":null,"screenshot_url":null,"scanned_at":"2026-06-21T00:00:00.000Z","freshness":"live","engine_version":"linkshield-v1"}));
+    });
+    let result = client(&server)
+        .scan("https://example.com", "standard")
+        .await
+        .unwrap();
+    assert_eq!(result.verdict, "SAFE");
+    mock.assert();
+}
+
+#[tokio::test]
 async fn uses_api_key_from_environment() {
+    let _guard = environment_lock().lock().unwrap();
     std::env::set_var("LINKSHIELDAI_API_KEY", "env-key");
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
-        when.method(GET).path("/").query_param("key", "env-key");
-        then.status(200).json_body_obj(&serde_json::json!({"result": "likely safe"}));
+        when.method(GET)
+            .path("/")
+            .header("authorization", "Bearer env-key")
+            .query_param("url", "https://example.com");
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"result": "likely safe"}));
     });
 
     let client = LinkShieldAI::builder()
@@ -51,9 +77,10 @@ async fn basic_check_builds_query_and_parses_malicious() {
     let mock = server.mock(|when, then| {
         when.method(GET)
             .path("/")
-            .query_param("key", "test-key")
+            .header("authorization", "Bearer test-key")
             .query_param("url", "https://bad.test/login");
-        then.status(200).json_body_obj(&serde_json::json!({"result": "Might be malicious"}));
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"result": "Might be malicious"}));
     });
 
     let result = client(&server)
@@ -71,10 +98,14 @@ async fn basic_check_safe_response() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/");
-        then.status(200).json_body_obj(&serde_json::json!({"result": "likely safe"}));
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"result": "likely safe"}));
     });
 
-    let result = client(&server).basic_check("https://example.com").await.unwrap();
+    let result = client(&server)
+        .basic_check("https://example.com")
+        .await
+        .unwrap();
 
     assert!(!result.is_malicious);
     assert!(result.is_safe);
@@ -93,7 +124,10 @@ async fn detailed_check_normalizes_screenshot_url_and_tag() {
         }));
     });
 
-    let result = client(&server).detailed_check("https://phish.test").await.unwrap();
+    let result = client(&server)
+        .detailed_check("https://phish.test")
+        .await
+        .unwrap();
 
     assert!(result.is_malicious);
     assert_eq!(
@@ -107,13 +141,18 @@ async fn detailed_check_normalizes_screenshot_url_and_tag() {
 async fn screenshot_downloads_bytes_and_writes_file() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
-        when.method(GET).path("/screenshot/abc.png");
+        when.method(GET)
+            .path("/screenshot/abc.png")
+            .header("authorization", "Bearer test-key");
         then.status(200).body("PNGDATA");
     });
     let output = PathBuf::from(std::env::temp_dir()).join("linkshieldai-rust-shot.png");
 
     let content = client(&server)
-        .get_screenshot("https://api.linkshieldai.com/screenshot/abc.png", Some(&output))
+        .get_screenshot(
+            "https://api.linkshieldai.com/screenshot/abc.png",
+            Some(&output),
+        )
         .await
         .unwrap();
 
@@ -128,10 +167,14 @@ async fn nsfw_check_converts_string_boolean() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/nsfw/site");
-        then.status(200).json_body_obj(&serde_json::json!({"result": "True"}));
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"result": "True"}));
     });
 
-    let result = client(&server).nsfw_check("https://adult.test").await.unwrap();
+    let result = client(&server)
+        .nsfw_check("https://adult.test")
+        .await
+        .unwrap();
 
     assert!(result.is_nsfw);
 }
@@ -167,7 +210,8 @@ async fn error_payload_raises_response_error() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/classify_link");
-        then.status(200).json_body_obj(&serde_json::json!({"Error": "Unable to reach the site"}));
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"Error": "Unable to reach the site"}));
     });
 
     let error = client(&server)
@@ -184,7 +228,8 @@ async fn rate_limit_raises_rate_limit_error() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/");
-        then.status(429).json_body_obj(&serde_json::json!({"error": "Too many requests"}));
+        then.status(429)
+            .json_body_obj(&serde_json::json!({"error": "Too many requests"}));
     });
 
     let client = LinkShieldAI::builder()
@@ -203,7 +248,8 @@ async fn http_error_raises_status_error() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/chimera");
-        then.status(500).json_body_obj(&serde_json::json!({"error": "Invalid or unreachable URL."}));
+        then.status(500)
+            .json_body_obj(&serde_json::json!({"error": "Invalid or unreachable URL."}));
     });
 
     let client = LinkShieldAI::builder()
@@ -263,10 +309,15 @@ async fn invalid_html_response_includes_preview() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(GET).path("/");
-        then.status(200).header("content-type", "text/html").body("<html>oops</html>");
+        then.status(200)
+            .header("content-type", "text/html")
+            .body("<html>oops</html>");
     });
 
-    let error = client(&server).basic_check("https://example.com").await.unwrap_err();
+    let error = client(&server)
+        .basic_check("https://example.com")
+        .await
+        .unwrap_err();
 
     assert!(matches!(error, LinkShieldAIError::Response { .. }));
     assert!(error.to_string().contains("Body preview"));
